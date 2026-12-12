@@ -27,23 +27,22 @@ import java.io.File
 import java.util.concurrent.ConcurrentHashMap
 import kotlin.math.abs
 import kotlin.math.ln
+import kotlin.math.min
 
 /**
  * Simple dictionary based autocorrect for Russian and English.
  *
- * Every language knows a large list of valid word forms and a smaller pool of the most frequent words that are used
- * as correction candidates. A typed word that is neither known nor in the user dictionary is compared to the pool
- * using a weighted Damerau-Levenshtein distance, where substituting a letter by a neighbouring key of the keyboard
- * is cheaper than an arbitrary substitution.
+ * Every language knows a large list of valid word forms and a pool of the most frequent words that are used as
+ * correction candidates. A typed word that is neither known nor in the user dictionary is compared to the pool
+ * using a weighted Damerau-Levenshtein distance. Typical mistakes are cheap: neighbouring keys, letters that sound
+ * alike (unstressed vowels, voiced/voiceless consonants), doubled letters and the soft sign.
  */
 object Autocorrect {
     private const val PREFS_NAME = "ru_autocorrect"
     private const val PREF_ENABLED = "enabled"
 
-    private const val POOL_SIZE = 100_000
     private const val MAX_CANDIDATES = 6
     private const val SEARCH_CUTOFF = 2.0
-    private const val AUTO_CUTOFF = 1.0
     private const val MIN_AUTO_COUNT = 50
 
     // A known word that is rare (below DOMINATED_MAX_COUNT) is treated as a typo, if a close word
@@ -52,6 +51,13 @@ object Autocorrect {
     private const val DOMINATED_MAX_COUNT = 500
     private const val DOMINANCE_RATIO = 60
     private const val MIN_DOMINANT_COUNT = 2000
+
+    // Corrections that need more than one cheap edit are only applied to common words and only if the
+    // best candidate clearly beats the runner-up.
+    private const val AMBIGUITY_MARGIN = 1.0
+
+    // How much one unit of distance weighs against the (logarithmic) word frequency.
+    private const val COST_WEIGHT = 7.0
 
     class Correction(
         /** The word as it was typed. */
@@ -75,6 +81,17 @@ object Autocorrect {
         val forced: Map<String, String>,
         /** Added to the distance if a candidate of a different length starts with another letter. */
         val firstLetterPenalty: Double,
+        val poolSize: Int,
+        /** Pairs of letters that are often confused (they sound alike) and the cost of substituting one by the other. */
+        val phonetic: List<Pair<String, Double>>,
+        /** Letters that are cheap to insert or delete (e.g. the Russian soft sign). */
+        val softLetters: String,
+        /** Highest distance for automatic correction of words with 5-6 letters. */
+        val autoCostMedium: Double,
+        /** Highest distance for automatic correction of words with 7+ letters. */
+        val autoCostLong: Double,
+        /** First letter of the alphabet, used for the letter bit masks. */
+        val maskBase: Char,
     )
 
     private val configs: Map<String, LangConfig> = linkedMapOf(
@@ -92,9 +109,36 @@ object Autocorrect {
                 "ковдорская", "ковдорского", "ковдорском", "мурманск", "мурманска", "мурманске", "мурманская",
                 "мурманской", "мончегорск", "апатиты", "оленегорск", "кировск", "ловозеро", "полярные", "зори",
                 "гок", "тэц", "ппр", "лот",
+                "ваще", "ничо", "спс", "пжл", "збс", "лол", "кек", "мда", "кринж", "хз", "имхо", "ништяк",
+                "чел", "чуваки", "жесть", "прикол", "норм", "окей", "канеш", "ладненько", "блин", "ништяк",
             ),
-            forced = emptyMap(),
+            forced = mapOf(
+                "вобщем" to "в общем", "вообщем" to "в общем", "вобще" to "вообще", "тоесть" to "то есть",
+                "незнаю" to "не знаю", "сдесь" to "здесь", "севодня" to "сегодня", "сегодя" to "сегодня",
+                "сёдня" to "сегодня", "пожалуйсто" to "пожалуйста", "пожалуста" to "пожалуйста",
+                "пожалста" to "пожалуйста", "пожайлуста" to "пожалуйста", "спосибо" to "спасибо",
+                "спасиба" to "спасибо", "здраствуйте" to "здравствуйте", "здраствуй" to "здравствуй",
+                "канешно" to "конечно", "конешно" to "конечно", "карочи" to "короче", "корочи" to "короче",
+                "чтоли" to "что ли", "потомучто" to "потому что", "чтото" to "что-то", "чтонибудь" to "что-нибудь",
+                "когдато" to "когда-то", "кудато" to "куда-то", "гдето" to "где-то", "почемуто" to "почему-то",
+                "ктото" to "кто-то", "какойто" to "какой-то", "ктонибудь" to "кто-нибудь",
+                "гденибудь" to "где-нибудь", "вродебы" to "вроде бы", "изза" to "из-за", "изпод" to "из-под",
+                "всетаки" to "всё-таки", "всеравно" to "всё равно", "извените" to "извините",
+                "извеняюсь" to "извиняюсь", "нормално" to "нормально", "щяс" to "щас",
+                "вобчем" to "в общем", "учавствовать" to "участвовать", "учавствую" to "участвую",
+                "учавствуем" to "участвуем", "ихний" to "их", "еёный" to "её",
+            ),
             firstLetterPenalty = 0.0,
+            poolSize = 200_000,
+            phonetic = listOf(
+                "ао" to 0.35, "еи" to 0.35, "ея" to 0.5, "иы" to 0.5, "эе" to 0.4, "юу" to 0.6, "яа" to 0.5,
+                "бп" to 0.45, "вф" to 0.45, "гк" to 0.45, "дт" to 0.45, "жш" to 0.45, "зс" to 0.45,
+                "чщ" to 0.5, "шщ" to 0.5, "цс" to 0.6, "чш" to 0.6, "тц" to 0.6, "ьъ" to 0.3,
+            ),
+            softLetters = "ьъ",
+            autoCostMedium = 1.4,
+            autoCostLong = 2.0,
+            maskBase = 'а',
         ),
         "en" to LangConfig(
             code = "en",
@@ -133,6 +177,12 @@ object Autocorrect {
                 "teh" to "the", "taht" to "that", "adn" to "and", "jsut" to "just",
             ),
             firstLetterPenalty = 0.4,
+            poolSize = 100_000,
+            phonetic = emptyList(),
+            softLetters = "",
+            autoCostMedium = 1.0,
+            autoCostLong = 1.0,
+            maskBase = 'a',
         ),
     )
 
@@ -217,12 +267,16 @@ object Autocorrect {
         private var poolWords: Array<String> = emptyArray()
         private var poolNorm: Array<String> = emptyArray()
         private var poolCounts: IntArray = IntArray(0)
+        private var poolMasks: IntArray = IntArray(0)
         private val userWords: MutableSet<String> = ConcurrentHashMap.newKeySet()
         private val userWordsLock = Any()
 
         // Keyboard geometry used for the "neighbouring key" substitution cost.
         private val keyX = HashMap<Char, Double>()
         private val keyY = HashMap<Char, Int>()
+
+        // Substitution costs for letters that sound alike, key = a * 65536 + b (both directions).
+        private val phoneticCost = HashMap<Int, Double>()
 
         init {
             val offsets = doubleArrayOf(0.0, 0.25, 0.75)
@@ -232,6 +286,11 @@ object Autocorrect {
                     keyY[c] = y
                 }
             }
+            for ((pair, cost) in cfg.phonetic) {
+                if (pair.length != 2) continue
+                phoneticCost[pair[0].code * 65536 + pair[1].code] = cost
+                phoneticCost[pair[1].code * 65536 + pair[0].code] = cost
+            }
         }
 
         private fun norm(s: String): String {
@@ -239,11 +298,20 @@ object Autocorrect {
             return if (cfg.code == "ru") lower.replace('ё', 'е') else lower
         }
 
+        private fun mask(s: String): Int {
+            var m = 0
+            for (ch in s) {
+                val k = ch - cfg.maskBase
+                if (k in 0..31) m = m or (1 shl k)
+            }
+            return m
+        }
+
         fun load(ctx: Context) {
             try {
                 val knownMap = HashMap<String, Int>(300_000)
-                val words = ArrayList<String>(POOL_SIZE)
-                val counts = ArrayList<Int>(POOL_SIZE)
+                val words = ArrayList<String>(cfg.poolSize)
+                val counts = ArrayList<Int>(cfg.poolSize)
                 ctx.assets.open(cfg.assetPath).bufferedReader(Charsets.UTF_8).useLines { lines ->
                     for (line in lines) {
                         val sep = line.lastIndexOf(' ')
@@ -253,7 +321,7 @@ object Autocorrect {
                         val nk = norm(word)
                         val prevCount = knownMap[nk]
                         if (prevCount == null || count > prevCount) knownMap[nk] = count
-                        if (words.size < POOL_SIZE) {
+                        if (words.size < cfg.poolSize && !cfg.forced.containsKey(nk)) {
                             words.add(word)
                             counts.add(count)
                         }
@@ -275,6 +343,7 @@ object Autocorrect {
                 poolWords = words.toTypedArray()
                 poolNorm = Array(words.size) { norm(words[it]) }
                 poolCounts = counts.toIntArray()
+                poolMasks = IntArray(words.size) { mask(poolNorm[it]) }
                 ready = true
             } catch (_: Throwable) {
                 ready = false
@@ -319,6 +388,9 @@ object Autocorrect {
             if (ownCount != null && ownCount >= DOMINATED_MAX_COUNT) return null
 
             val len = target.length
+            val tMask = mask(target)
+            val maxBits = if (len >= 8) 6 else 4
+            val gapsA = DoubleArray(len) { gapIn(target, it) }
             val hits = ArrayList<Hit>()
             val bufSize = len + 4
             val rowA = DoubleArray(bufSize)
@@ -327,33 +399,71 @@ object Autocorrect {
             val words = poolWords
             val norms = poolNorm
             val counts = poolCounts
+            val masks = poolMasks
             for (i in norms.indices) {
                 val cand = norms[i]
                 val dl = cand.length - len
                 if (dl < -2 || dl > 2) continue
-                var d = distance(target, cand, SEARCH_CUTOFF, rowA, rowB, rowC)
+                if (Integer.bitCount(masks[i] xor tMask) > maxBits) continue
+                var d = distance(target, cand, gapsA, SEARCH_CUTOFF, rowA, rowB, rowC)
                 if (d <= 0.0 || d > SEARCH_CUTOFF) continue
                 if (cfg.firstLetterPenalty > 0.0 && cand.length != len && cand[0] != target[0]) {
                     d += cfg.firstLetterPenalty
                     if (d > SEARCH_CUTOFF) continue
                 }
-                hits.add(Hit(words[i], d, counts[i], ln(counts[i].toDouble() + 1.0) - 4.0 * d))
+                hits.add(Hit(words[i], cand, d, counts[i], ln(counts[i].toDouble() + 1.0) - COST_WEIGHT * d))
             }
             if (hits.isEmpty()) return null
             hits.sortByDescending { it.score }
 
-            val limit = if (len == 3) 1.0 else AUTO_CUTOFF
-            val auto = if (ownCount == null) {
-                hits.firstOrNull {
-                    it.cost <= limit && it.count >= MIN_AUTO_COUNT && (len > 3 || it.count >= 3000)
+            val auto: Hit
+            if (ownCount == null) {
+                val allowed = when {
+                    len <= 4 -> 1.0
+                    len <= 6 -> cfg.autoCostMedium
+                    else -> cfg.autoCostLong
+                }
+                // A candidate is a real word, if it is frequent enough or at least not a typo of a much more
+                // frequent word (the dictionaries contain many typos with low counts).
+                var typoChecks = 0
+                fun isRealWord(h: Hit): Boolean {
+                    if (h.count >= DOMINATED_MAX_COUNT) return true
+                    if (h.count < MIN_AUTO_COUNT || typoChecks >= 8) return false
+                    typoChecks++
+                    return !isTypoVariant(h.norm, h.count)
+                }
+                val eligible = ArrayList<Hit>()
+                for (h in hits) {
+                    if (eligible.size >= 8) break
+                    if (len <= 3 && h.count < 3000) continue
+                    if (h.cost > 1.0 && (h.cost > allowed || looksLikeOtherForm(target, h.norm))) continue
+                    // Rare target words are only accepted if they are very close to what was typed.
+                    if (h.cost > 0.9 && h.count < MIN_DOMINANT_COUNT) continue
+                    if (!isRealWord(h)) continue
+                    eligible.add(h)
+                }
+                if (eligible.isEmpty()) return null
+                val single = eligible.firstOrNull { it.cost <= 1.0 }
+                if (single != null) {
+                    auto = single
+                } else {
+                    // Only multi-edit candidates: take the closest ones (by distance), then the most frequent.
+                    val minCost = eligible.minOf { it.cost }
+                    val tier = eligible.filter { it.cost <= minCost + 0.3 }
+                    auto = tier.first()
+                    // Several about equally good candidates: do not guess.
+                    val second = tier.getOrNull(1)
+                    if (second != null && second.score > auto.score - AMBIGUITY_MARGIN) return null
+                    // A clearly closer word that is just too rare for automatic use: do not guess a worse one.
+                    if (hits.take(40).any { it.cost < auto.cost - 0.3 && isRealWord(it) }) return null
                 }
             } else {
                 // Known but rare word: only correct it, if a very close word is much more frequent.
-                hits.firstOrNull {
-                    it.cost <= 1.0 && it.count >= MIN_DOMINANT_COUNT &&
+                auto = hits.firstOrNull {
+                    it.cost <= 1.0 && it.norm[0] == target[0] && it.count >= MIN_DOMINANT_COUNT &&
                         it.count.toLong() >= DOMINANCE_RATIO.toLong() * ownCount
-                }
-            } ?: return null
+                } ?: return null
+            }
 
             val ordered = ArrayList<Hit>()
             ordered.add(auto)
@@ -366,25 +476,76 @@ object Autocorrect {
             return Correction(typed, candidates)
         }
 
+        /**
+         * True, if the two words differ only in the last three letters. For Russian this is usually another word
+         * form of the same word (not a typo), so multi-edit corrections are not applied then.
+         */
+        private fun looksLikeOtherForm(a: String, b: String): Boolean {
+            val limit = min(a.length, b.length)
+            var common = 0
+            while (common < limit && a[common] == b[common]) common++
+            return common >= a.length - 3 && common >= b.length - 3
+        }
+
+        /**
+         * True, if [norm] looks like a typo of another, much more frequent word: one edit away and the same first
+         * letter (people rarely mistype the first letter, and words like город / огород are different words).
+         */
+        private fun isTypoVariant(norm: String, count: Int): Boolean {
+            val len = norm.length
+            val tMask = mask(norm)
+            val gapsA = DoubleArray(len) { gapIn(norm, it) }
+            val rowA = DoubleArray(len + 4)
+            val rowB = DoubleArray(len + 4)
+            val rowC = DoubleArray(len + 4)
+            val minCount = maxOf(MIN_DOMINANT_COUNT.toLong(), DOMINANCE_RATIO.toLong() * count)
+            val norms = poolNorm
+            val counts = poolCounts
+            val masks = poolMasks
+            for (i in norms.indices) {
+                if (counts[i].toLong() < minCount) continue
+                val cand = norms[i]
+                if (abs(cand.length - len) > 1) continue
+                if (cand[0] != norm[0]) continue
+                if (Integer.bitCount(masks[i] xor tMask) > 2) continue
+                val d = distance(norm, cand, gapsA, 1.0, rowA, rowB, rowC)
+                if (d > 0.0 && d <= 1.0) return true
+            }
+            return false
+        }
+
         private fun applyCase(word: String, capitalize: Boolean): String {
             return if (capitalize) word.replaceFirstChar { it.uppercaseChar() } else word
         }
 
-        private class Hit(val word: String, val cost: Double, val count: Int, val score: Double)
+        private class Hit(val word: String, val norm: String, val cost: Double, val count: Int, val score: Double)
 
         private fun substitutionCost(a: Char, b: Char): Double {
             if (a == b) return 0.0
+            var best = 1.0
             val ax = keyX[a]
             val bx = keyX[b]
             val ay = keyY[a]
             val by = keyY[b]
             if (ax != null && bx != null && ay != null && by != null) {
-                if (abs(ay - by) <= 1 && abs(ax - bx) <= 1.0) return 0.6
+                if (abs(ay - by) <= 1 && abs(ax - bx) <= 1.0) best = 0.6
             }
-            return 1.0
+            val ph = phoneticCost[a.code * 65536 + b.code]
+            if (ph != null && ph < best) best = ph
+            return best
         }
 
-        private fun gap(c: Char): Double = if (c == '\'') 0.5 else 1.0
+        /**
+         * Cost of inserting or deleting the letter at [idx] of [s]: apostrophes, soft letters and doubled letters
+         * are cheap, because these are the letters people most often forget or add.
+         */
+        private fun gapIn(s: String, idx: Int): Double {
+            val c = s[idx]
+            if (c == '\'') return 0.5
+            if (cfg.softLetters.indexOf(c) >= 0) return 0.7
+            if ((idx > 0 && s[idx - 1] == c) || (idx + 1 < s.length && s[idx + 1] == c)) return 0.5
+            return 1.0
+        }
 
         /**
          * Weighted optimal string alignment distance. Returns a value greater than [cutoff] as soon as it is clear
@@ -393,6 +554,7 @@ object Autocorrect {
         private fun distance(
             a: String,
             b: String,
+            gapsA: DoubleArray,
             cutoff: Double,
             buf0: DoubleArray,
             buf1: DoubleArray,
@@ -404,20 +566,21 @@ object Autocorrect {
             var p2 = buf0
             var p1 = buf1
             var c = buf2
+            val gapsB = DoubleArray(m) { gapIn(b, it) }
             p1[0] = 0.0
-            for (j in 1..m) p1[j] = p1[j - 1] + gap(b[j - 1])
+            for (j in 1..m) p1[j] = p1[j - 1] + gapsB[j - 1]
             var col0 = 0.0
             for (i in 1..n) {
                 val ca = a[i - 1]
-                col0 += gap(ca)
+                col0 += gapsA[i - 1]
                 c[0] = col0
                 var rowMin = c[0]
                 for (j in 1..m) {
                     val cb = b[j - 1]
                     var v = p1[j - 1] + substitutionCost(ca, cb)
-                    val del = p1[j] + gap(ca)
+                    val del = p1[j] + gapsA[i - 1]
                     if (del < v) v = del
-                    val ins = c[j - 1] + gap(cb)
+                    val ins = c[j - 1] + gapsB[j - 1]
                     if (ins < v) v = ins
                     if (i > 1 && j > 1 && ca == b[j - 2] && a[i - 2] == cb) {
                         val tr = p2[j - 2] + 0.9
