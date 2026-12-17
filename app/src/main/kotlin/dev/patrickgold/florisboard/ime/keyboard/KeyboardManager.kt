@@ -330,25 +330,34 @@ class KeyboardManager(context: Context) : InputKeyEventReceiver {
             }
     }
 
-    private val punctuationAfterWordCodes = setOf('.'.code, ','.code, '!'.code, '?'.code, ';'.code, ':'.code)
+    private val punctuationAfterWordCodes = setOf(
+        '.'.code, ','.code, '!'.code, '?'.code, ';'.code, ':'.code, ')'.code, ']'.code, '}'.code, '»'.code,
+        '…'.code,
+    )
 
     @Volatile
     private var spaceAfterWord = false
 
     fun hasArmedCorrection(): Boolean = armedCorrection != null
 
+    private val _correctionUi = kotlinx.coroutines.flow.MutableStateFlow<List<CorrectionCandidate>>(emptyList())
+
+    /** The words shown in the correction strip above the keyboard (empty if the strip is hidden). */
+    val correctionUiFlow: kotlinx.coroutines.flow.StateFlow<List<CorrectionCandidate>>
+        get() = _correctionUi
+
     private fun updateCorrectionUi(armed: ArmedCorrection?) {
         if (armed == null) {
-            nlpManager.showCorrectionCandidates(null)
+            _correctionUi.value = emptyList()
             return
         }
-        val list = ArrayList<SuggestionCandidate>(3)
+        val list = ArrayList<CorrectionCandidate>(3)
         list.add(CorrectionCandidate(0, armed.original, armed.pos == 0))
         list.add(CorrectionCandidate(1, armed.candidates[0], armed.pos == 1))
         if (armed.candidates.size > 1) {
             list.add(CorrectionCandidate(2, armed.candidates[armed.altIndex], armed.pos == 2))
         }
-        nlpManager.showCorrectionCandidates(list)
+        _correctionUi.value = list
     }
 
     private fun tryAutocorrectBeforeSpace(): ArmedCorrection? {
@@ -878,6 +887,8 @@ class KeyboardManager(context: Context) : InputKeyEventReceiver {
             if (lastChar != " ") {
                 editorInstance.commitText(" ")
             }
+            // A following punctuation mark (e.g. "?!" or "...") attaches again, removing this space.
+            spaceAfterWord = true
         }
     }
 
