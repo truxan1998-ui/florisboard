@@ -16,32 +16,31 @@
 
 package dev.patrickgold.florisboard.ime.nlp.autocorrect
 
-import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.text.BasicText
+import androidx.compose.foundation.layout.width
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.text.TextStyle
-import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
+import dev.patrickgold.florisboard.ime.theme.FlorisImeUi
 import dev.patrickgold.florisboard.keyboardManager
+import org.florisboard.lib.snygg.SnyggSelector
+import org.florisboard.lib.snygg.ui.SnyggColumn
+import org.florisboard.lib.snygg.ui.SnyggRow
+import org.florisboard.lib.snygg.ui.SnyggSpacer
+import org.florisboard.lib.snygg.ui.SnyggText
 
 /**
  * The strip with up to three words shown above the keyboard right after an autocorrection:
- * the typed word, the applied correction and an alternative. It does not depend on the smartbar settings.
+ * the typed word, the applied correction and an alternative. It is drawn with the same theme elements as the
+ * smartbar suggestions (so it matches the keyboard colors), but does not depend on the smartbar settings.
  */
 @Composable
 fun CorrectionStrip() {
@@ -49,36 +48,48 @@ fun CorrectionStrip() {
     val keyboardManager by context.keyboardManager()
     val items by keyboardManager.correctionUiFlow.collectAsState()
     if (items.isEmpty()) return
-    Row(
+
+    val wordElement = FlorisImeUi.SmartbarCandidateWord.elementName
+    SnyggRow(
+        elementName = FlorisImeUi.SmartbarCandidatesRow.elementName,
         modifier = Modifier
             .fillMaxWidth()
-            .height(44.dp)
-            .background(Color(0xFF263238)),
-        verticalAlignment = Alignment.CenterVertically,
+            .height(30.dp),
+        horizontalArrangement = Arrangement.Start,
     ) {
-        for (item in items) {
-            Column(
+        for ((n, item) in items.withIndex()) {
+            if (n > 0) {
+                SnyggSpacer(
+                    elementName = FlorisImeUi.SmartbarCandidateSpacer.elementName,
+                    modifier = Modifier
+                        .width(1.dp)
+                        .fillMaxHeight(0.6f)
+                        .align(Alignment.CenterVertically),
+                )
+            }
+            // The selected word is drawn like a pressed / auto-commit suggestion.
+            val attributes = mapOf("auto-commit" to if (item.selected) 1 else 0)
+            val selector = if (item.selected) SnyggSelector.PRESSED else SnyggSelector.NONE
+            SnyggRow(
+                elementName = wordElement,
+                attributes = attributes,
+                selector = selector,
                 modifier = Modifier
                     .weight(1f)
                     .fillMaxHeight()
                     .clickable { keyboardManager.selectCorrectionSlot(item.slot) },
-                horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.Center,
+                verticalAlignment = Alignment.CenterVertically,
             ) {
-                BasicText(
-                    text = item.text.toString(),
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    style = TextStyle(
-                        color = if (item.selected) Color.White else Color(0xFFB0BEC5),
-                        fontSize = 18.sp,
-                        fontWeight = if (item.selected) FontWeight.Bold else FontWeight.Normal,
-                    ),
-                )
-                if (item.selected) {
-                    BasicText(
-                        text = "●",
-                        style = TextStyle(color = Color(0xFF80CBC4), fontSize = 8.sp),
+                SnyggColumn(
+                    modifier = Modifier.weight(1f),
+                    verticalArrangement = Arrangement.Center,
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                ) {
+                    SnyggText(
+                        elementName = "$wordElement-text",
+                        attributes = attributes,
+                        selector = selector,
+                        text = item.text.toString(),
                     )
                 }
             }

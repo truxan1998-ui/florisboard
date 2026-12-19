@@ -659,6 +659,15 @@ private class TextKeyboardLayoutController(
         val activeKey = pointer.activeKey
         if (initialKey != null && activeKey != null) {
             activeKey.isPressed = false
+            // Remember where the key was hit; the autocorrect uses this to guess which neighbour key was meant.
+            run {
+                val bounds = activeKey.touchBounds
+                if (bounds.width > 0f && bounds.height > 0f) {
+                    val ox = ((pointer.downX - bounds.left) / bounds.width - 0.5f).coerceIn(-0.9f, 0.9f)
+                    val oy = ((pointer.downY - bounds.top) / bounds.height - 0.5f).coerceIn(-0.9f, 0.9f)
+                    keyboardManager.recordTouch(activeKey.computedData.code, ox, oy)
+                }
+            }
             if (popupUiController.isSuitableForPopups(activeKey)) {
                 val retData = popupUiController.getActiveKeyData(activeKey)
                 if (retData != null && !pointer.hasTriggeredGestureMove) {

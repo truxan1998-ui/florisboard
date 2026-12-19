@@ -340,6 +340,56 @@ class KeyboardManager(context: Context) : InputKeyEventReceiver {
 
     fun hasArmedCorrection(): Boolean = armedCorrection != null
 
+    private class TouchRecord(val ch: Char, val dx: Float, val dy: Float)
+
+    private val touchLog = ArrayList<TouchRecord>()
+    private val touchLogLock = Any()
+
+    /**
+     * Remembers where a letter key was hit (offset from the key center in key widths / heights), so that the
+     * autocorrect can tell which neighbour key was probably meant.
+     */
+    fun recordTouch(code: Int, dx: Float, dy: Float) {
+        if (code <= 0 || !Character.isLetter(code)) return
+        val ch = Character.toLowerCase(code).toChar()
+        synchronized(touchLogLock) {
+            touchLog.add(TouchRecord(ch, dx, dy))
+            if (touchLog.size > 40) touchLog.removeAt(0)
+        }
+    }
+
+    /**
+     * The recorded touch offsets of the letters of [word] (dx, dy per letter), or null if the log does not match
+     * the word (e.g. the text was edited in between).
+     */
+    private fun takeTouchOffsets(word: String): FloatArray? {
+        val result: FloatArray? = synchronized(touchLogLock) {
+            val n = word.length
+            var res: FloatArray? = null
+            if (touchLog.size >= n) {
+                val tail = touchLog.subList(touchLog.size - n, touchLog.size)
+                var ok = true
+                for (i in 0 until n) {
+                    if (tail[i].ch != Character.toLowerCase(word[i])) {
+                        ok = false
+                        break
+                    }
+                }
+                if (ok) {
+                    val out = FloatArray(n * 2)
+                    for (i in 0 until n) {
+                        out[2 * i] = tail[i].dx
+                        out[2 * i + 1] = tail[i].dy
+                    }
+                    res = out
+                }
+            }
+            touchLog.clear()
+            res
+        }
+        return result
+    }
+
     private val _correctionUi = kotlinx.coroutines.flow.MutableStateFlow<List<CorrectionCandidate>>(emptyList())
 
     /** The words shown in the correction strip above the keyboard (empty if the strip is hidden). */
@@ -383,7 +433,8 @@ class KeyboardManager(context: Context) : InputKeyEventReceiver {
             val isSentenceStart = head.isEmpty() || head.last() in ".!?\n"
             if (!isSentenceStart) return null
         }
-        val correction = Autocorrect.correct(lang, word) ?: return null
+        val offsets = takeTouchOffsets(word)
+        val correction = Autocorrect.correct(lang, word, offsets) ?: return null
         val applied = correction.candidates.firstOrNull() ?: return null
         if (!editorInstance.finalizeComposingText(applied)) return null
         return ArmedCorrection(lang, correction.original, correction.candidates, 1, 1)
